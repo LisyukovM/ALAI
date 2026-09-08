@@ -8,7 +8,7 @@ on:
       - '.github/workflows/chatgpt-transcribe.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   PYTHONUNBUFFERED: '1'
@@ -25,10 +25,14 @@ jobs:
           set -euo pipefail
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out private.pem 2>/dev/null
           openssl rsa -pubout -in private.pem -out public.pem 2>/dev/null
-          echo "===CHATGPT_PUBLIC_KEY_B64_BEGIN==="
-          base64 -w0 public.pem
-          echo
-          echo "===CHATGPT_PUBLIC_KEY_B64_END==="
+
+          key_b64=$(base64 -w0 public.pem)
+          payload=$(jq -nc --arg m "Publish ephemeral transcription key" --arg c "$key_b64" --arg b "$GITHUB_REF_NAME" '{message:$m,content:$c,branch:$b}')
+          curl -fsSL -X PUT \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/transcribe_public_key.pem" \
+            -d "$payload" >/dev/null
 
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/transcribe_manifest.json?ref=${GITHUB_REF_NAME}"
           found=0
