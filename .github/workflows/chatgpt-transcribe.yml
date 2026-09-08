@@ -1,0 +1,90 @@
+name: ChatGPT Temporary Transcription
+
+on:
+  push:
+    branches:
+      - chatgpt-transcribe-temp
+    paths:
+      - '.github/workflows/chatgpt-transcribe.yml'
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  transcribe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Prepare ephemeral key and wait for encrypted payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out private.pem 2>/dev/null
+          openssl rsa -pubout -in private.pem -out public.pem 2>/dev/null
+          echo "===CHATGPT_PUBLIC_KEY_B64_BEGIN==="
+          base64 -w0 public.pem
+          echo
+          echo "===CHATGPT_PUBLIC_KEY_B64_END==="
+
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/transcribe_manifest.json?ref=${GITHUB_REF_NAME}"
+          found=0
+          for i in $(seq 1 360); do
+            code=$(curl -sS -L -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -o manifest_resp.json -w "%{http_code}" "$api" || true)
+            if [ "$code" = "200" ]; then
+              jq -r '.content' manifest_resp.json | tr -d '\n' | base64 -d > manifest.json
+              found=1
+              echo "Encrypted payload manifest found."
+              break
+            fi
+            sleep 5
+          done
+          if [ "$found" != "1" ]; then
+            echo "Manifest was not provided in time." >&2
+            exit 2
+          fi
+
+          download_blob() {
+            sha="$1"
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/blobs/${sha}" \
+              | jq -r '.content' | tr -d '\n' | base64 -d
+          }
+
+          key_sha=$(jq -r '.key_blob' manifest.json)
+          download_blob "$key_sha" > encrypted_key.bin
+          openssl pkeyutl -decrypt -inkey private.pem -in encrypted_key.bin -out pass.txt \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
+
+          : > audio.enc
+          jq -r '.audio_blobs[]' manifest.json | while read -r sha; do
+            download_blob "$sha" >> audio.enc
+          done
+          openssl enc -d -aes-256-cbc -pbkdf2 -in audio.enc -out meeting_audio.opus -pass file:pass.txt
+          rm -f pass.txt encrypted_key.bin audio.enc private.pem public.pem
+
+      - name: Install Whisper
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install openai-whisper
+
+      - name: Transcribe Russian audio
+        run: |
+          mkdir -p out
+          whisper meeting_audio.opus --model base --language Russian --task transcribe --output_dir out --output_format all --verbose False
+          echo "===CHATGPT_TRANSCRIPT_TXT_BEGIN==="
+          cat out/meeting_audio.txt
+          echo "===CHATGPT_TRANSCRIPT_TXT_END==="
+          echo "===CHATGPT_TRANSCRIPT_SRT_BEGIN==="
+          cat out/meeting_audio.srt
+          echo "===CHATGPT_TRANSCRIPT_SRT_END==="
+
+      - name: Upload transcript artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-transcript
+          path: out/
+          retention-days: 1
